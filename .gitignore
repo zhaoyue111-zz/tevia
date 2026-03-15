@@ -1,0 +1,21 @@
+# python
+__pycache__/
+*.pyc
+*.pyo
+
+# pytorch
+*.pt
+*.pth
+*.ckpt
+
+# dataset
+data/
+
+# training
+logs/
+runs/
+outputs/
+checkpoints/
+
+# system
+.DS_Store
