@@ -1,3 +1,5 @@
+from transformers import AutoTokenizer
+
 from utils.model import TeViaSeg
 from monai.losses import DiceCELoss
 from torchmetrics import Dice # torchmetrics version=0.11.4
@@ -28,6 +30,33 @@ class TeViaWrapper(pl.LightningModule):
     def device(self):
         return self._device
 
+    def _attach_vis_hooks(self):
+        def attach(layer):
+            def layer_fwd_hook(mod, inp, out):
+                x = inp[0]
+                v = out[0] if isinstance(out, (tuple, list)) else out
+                layer._dbg_x = x.detach()
+                layer._dbg_vis_out = v.detach()
+
+            def self_hook(mod, inp, out):
+                v = out[0] if isinstance(out, (tuple, list)) else out
+                layer._dbg_self = v.detach()
+
+            def cross_hook(mod, inp, out):
+                v = out[0] if isinstance(out, (tuple, list)) else out
+                layer._dbg_cross = v.detach()
+
+            if getattr(layer, "_hooks_attached", False):
+                return
+            layer.register_forward_hook(layer_fwd_hook)
+            layer.self_attn.register_forward_hook(self_hook)
+            layer.cross_attn.register_forward_hook(cross_hook)
+            layer._hooks_attached = True
+
+        attach(self.model.decoder16.guide_layer)
+        attach(self.model.decoder8.guide_layer)
+        attach(self.model.decoder4.guide_layer)
+
     def __init__(self, args):
 
         super(TeViaWrapper, self).__init__()
@@ -36,6 +65,8 @@ class TeViaWrapper(pl.LightningModule):
         self.device=args.device
         self.lr = args.lr
         self.history = {}
+        self.tokenizer = AutoTokenizer.from_pretrained("microsoft/BiomedVLP-CXR-BERT-specialized",
+                                                       trust_remote_code=True)
 
         self.loss_fn = DiceCELoss()
 
@@ -48,6 +79,13 @@ class TeViaWrapper(pl.LightningModule):
         self.test_metrics = deepcopy(self.train_metrics)
         self.save_hyperparameters()
 
+        # __init__ 末尾调用
+        self._has_vis_hooks = False
+        if not self._has_vis_hooks:
+            self._attach_vis_hooks()
+            self._has_vis_hooks = True
+
+    # 1 训练前调用一次
     def configure_optimizers(self):
 
         optimizer = torch.optim.AdamW(self.model.parameters(),lr =  0.0003)
@@ -84,20 +122,65 @@ class TeViaWrapper(pl.LightningModule):
 
         #image, text, gt = x
         #preds = self(x)
-        preds, txt_means, vis_means= self(x)
+        preds, txt_means, vis_means, word_pixel_sim= self(x)  # preds:[B,1,224,224]
         # print(image_feat.shape,text_feat.shape)
 
         # #preds,os1 = self(x)
         # print("[TeViaWrapper] preds.shape:",preds.shape)
         # print("[TeViaWrapper] y.shape:", y.shape)
-        distanceloss = self.distanceloss(txt_means, vis_means)  #info_nce_loss  distanceloss
-        loss = self.loss_fn(preds, y) + 0.1 * distanceloss
 
-        return {'loss': loss, 'preds': preds.detach(), 'y': y.detach()}
+        distanceloss = self.distanceloss(txt_means, vis_means)  #info_nce_loss  distanceloss
+        dice_loss= self.loss_fn(preds, y)
+
+        self.log("train/distanceloss", distanceloss, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
+        self.log("train/dice_loss", dice_loss, on_step=True, on_epoch=True, prog_bar=False, sync_dist=True)
+        self.log("train/scale_16", self.model.decoder16.guide_layer.scale, on_step=True, on_epoch=True, prog_bar=False,
+                 sync_dist=True)
+        self.log("train/scale_8", self.model.decoder8.guide_layer.scale, on_step=True, on_epoch=True, prog_bar=False,
+                 sync_dist=True)
+        self.log("train/scale_4", self.model.decoder4.guide_layer.scale, on_step=True, on_epoch=True, prog_bar=False,
+                 sync_dist=True)
+
+        loss = self.loss_fn(preds, y) + 0.1 * distanceloss
+        return {'loss': loss, 'preds': preds.detach(), 'y': y.detach(), 'word_sim': word_pixel_sim.detach()}
 
     # =============  *.step: 每个训练 batch 调用一次，内部调用 shared_step
     def training_step(self, batch, batch_idx):
         return self.shared_step(batch,batch_idx)
+
+    def _tokenmap(self, tkn, H, W):
+        # tkn: [B,N,C] -> [B,1,H,W] (token能量)
+        m = tkn.norm(dim=2)  # [B,N]
+        m = m[0].view(H, W).unsqueeze(0).unsqueeze(0)
+        m = F.interpolate(m, size=(224, 224), mode='bilinear', align_corners=False)
+        # 归一化到[0,1]
+        mn = m.amin(dim=(2, 3), keepdim=True);
+        mx = m.amax(dim=(2, 3), keepdim=True)
+        return (m - mn) / (mx - mn + 1e-6)  # [1,1,224,224]
+
+    def _log_vis_fusion(self, stage_name, layer, H, global_step):
+        # 取到钩子缓存
+        x = getattr(layer, "_dbg_x", None)
+        s = getattr(layer, "_dbg_self", None)
+        c = getattr(layer, "_dbg_cross", None)
+        vout = getattr(layer, "_dbg_vis_out", None)
+        if any(z is None for z in (x, s, c, vout)):
+            return
+
+        # 重建 before / delta / after
+        vis_before = x + layer.self_attn_norm(s)
+        delta = layer.scale * layer.cross_attn_norm(c)
+        vis_after = vis_before + delta
+
+        # 空间图
+        m_before = self._tokenmap(vis_before, H, H)
+        m_delta = self._tokenmap(delta, H, H)
+        m_after = self._tokenmap(vis_after, H, H)
+
+        log = self.logger.experiment
+        log.add_image(f"vis_fusion/{stage_name}_before", m_before, global_step, dataformats="CHW")
+        log.add_image(f"vis_fusion/{stage_name}_delta", m_delta, global_step, dataformats="CHW")
+        log.add_image(f"vis_fusion/{stage_name}_after", m_after, global_step, dataformats="CHW")
 
     def validation_step(self, batch, batch_idx):
         outputs = self.shared_step(batch, batch_idx)
@@ -110,6 +193,27 @@ class TeViaWrapper(pl.LightningModule):
         grid_gt = torchvision.utils.make_grid(gts.float())
         self.logger.experiment.add_image("val_segmentation/val_pred", grid_pred, self.current_epoch)
         self.logger.experiment.add_image("val_segmentation/val_gt", grid_gt, self.current_epoch)
+
+        # 记录词-像素相似度热力图（仅取前5个有效词）
+        if 'word_sim' in outputs:
+            word_sim = outputs['word_sim']  # [B,L,H,W]
+            text = batch[0][1]
+            ids = text['input_ids'][0].cpu().tolist()
+            mask = text['attention_mask'][0].cpu().tolist()
+            tokens = self.tokenizer.convert_ids_to_tokens(ids)
+            maps = word_sim[0].cpu()  # [L,H,W]
+            kept = []
+            for i, (m, tok) in enumerate(zip(mask, tokens)):
+                if m == 1 and tok not in ["[CLS]", "[SEP]", "[PAD]"]:
+                    kept.append((i, tok))
+            for i, tok in kept[:5]:
+                m = maps[i]
+                self.logger.experiment.add_image(f"val_word_map/{tok}", m, self.current_epoch, dataformats="HW")
+
+        # 在 validation_step 末尾加：
+        self._log_vis_fusion("os16", self.model.decoder16.guide_layer, H=7, global_step=self.current_epoch)
+        self._log_vis_fusion("os8", self.model.decoder8.guide_layer, H=14, global_step=self.current_epoch)
+        self._log_vis_fusion("os4", self.model.decoder4.guide_layer, H=28, global_step=self.current_epoch)
 
         return outputs
 

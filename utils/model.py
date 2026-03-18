@@ -34,6 +34,11 @@ class BERTModel(nn.Module):
             param.requires_grad = False
 
     def forward(self, input_ids, attention_mask):
+        '''
+        input_ids:[B, L]
+        attention_mask:[B, L]
+        return [B,L,768]  768是BiomedVLP CXR-BERT的隐藏维度hidden_size,表示每个token的嵌入长度
+        '''
         output = self.model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True,
                             return_dict=True)
         # get 1+2+last layer
@@ -74,16 +79,17 @@ class TeViaSeg(nn.Module):
         self.spatial_dim = [7, 14, 28, 56]  # 224*224
         feature_dim = [768, 384, 192, 96]
 
-        self.decoder16 = GuideDecoder(feature_dim[0], feature_dim[1], self.spatial_dim[0], 24)
+        self.decoder16 = GuideDecoder(in_channels=feature_dim[0], out_channels=feature_dim[1], spatial_size=self.spatial_dim[0], text_len=24)
         self.decoder8 = GuideDecoder(feature_dim[1], feature_dim[2], self.spatial_dim[1], 12)
         self.decoder4 = GuideDecoder(feature_dim[2], feature_dim[3], self.spatial_dim[2], 9)
         self.decoder1 = SubpixelUpsample(2, feature_dim[3], 24, 4)
 
-        self.out = UnetOutBlock(2, in_channels=24, out_channels=1)
+        self.out = UnetOutBlock(2, in_channels=24, out_channels=1)  # 1*1卷积
 
         self.conv1 = nn.Conv2d(24, 3, kernel_size=1, stride=1, padding=0)
         self.conv2 = nn.Conv2d(24, 6, kernel_size=1, stride=1, padding=0)
         self.conv3 = nn.Conv2d(24, 3, kernel_size=1, stride=1, padding=0)
+        self.text2vis = nn.Linear(768, 24)
 
         self.feat1 = []  # torch.zero  ()#   (768) list
         self.feat2 = []  # torch.zero  ()#   (384)
@@ -96,6 +102,14 @@ class TeViaSeg(nn.Module):
         self.alpha = 0.99
 
     def forward(self, data, epoch):
+        '''
+        :param data: [image,text,gt]  image:[B,1,224,224]  text:{"input_ids":[B,24],"attention_mask":[B,24]}  gt:[B,1,224,224]
+        :param epoch:
+        :return: out [B,1,224,224] 倒数第二层的输出
+        txt_means [B,768] [B,384] [B,192]
+        vis_means [B,768] [B,384] [B,192]
+        word_pixel_sim
+        '''
 
         image, text, gt = data
 
@@ -115,13 +129,13 @@ class TeViaSeg(nn.Module):
                              1:]  # 4 8 16 32   convnext: Embedding + 4 layers feature map   (8, 96, 56, 56) (8, 192, 28, 28) (8, 384, 14, 14) (8, 768, 7, 7)
             image_features = [rearrange(item, 'b c h w -> b (h w) c') for item in image_features]
 
-        os32 = image_features[3]
-        os16, txt16 = self.decoder16(os32, image_features[2], text_output, epoch, self.feat1_global)  # (8, 196, 384)
-        os8, txt8 = self.decoder8(os16, image_features[1], text_output, epoch, self.feat2_global)  # (8,   , 192)
-        os4, txt4 = self.decoder4(os8, image_features[0], text_output, epoch, self.feat3_global)  # (8, 3136, 96)
+        os32 = image_features[3] # [B,49,768]
+        os16, txt16 = self.decoder16(os32, image_features[2], text_output, epoch, self.feat1_global)  # os16:[B,196=4*49,384=768/2]  txt16:[B,24,768=os32[2]]
+        os8, txt8 = self.decoder8(os16, image_features[1], text_output, epoch, self.feat2_global)  # os8:[B,784=4*196,192=384/2]  txt8:[B,12,384=os16[2]]
+        os4, txt4 = self.decoder4(os8, image_features[0], text_output, epoch, self.feat3_global)  # os4:[B,3136=4*784,96=192/2]  txt4:[B,9,192=os8[2]]
 
-        os4 = rearrange(os4, 'B (H W) C -> B C H W', H=self.spatial_dim[-1], W=self.spatial_dim[-1])
-        os1 = self.decoder1(os4)  # (8,24,224,224)
+        os4 = rearrange(os4, 'B (H W) C -> B C H W', H=self.spatial_dim[-1], W=self.spatial_dim[-1]) # [B,96,56,56]
+        os1 = self.decoder1(os4)  # [B,24,224=56*4,224]
 
         B = os1.size(0)
 
@@ -140,47 +154,60 @@ class TeViaSeg(nn.Module):
         os1_v2t_s2 = F.interpolate(os1_v2t_s2, size=(8, 6), mode='bilinear', align_corners=False)  # b*16*16*3
         os1_v2t_s2 = os1_v2t_s2.permute(0, 3, 1, 2).contiguous()  # b*6*8*8
         os1_v2t_s2 = os1_v2t_s2.view(B, -1)  # (b, 384)
-        os1_v2t_s2_global = os1_v2t_s2.mean(0)  # 384)
+        os1_v2t_s2_global = os1_v2t_s2.mean(0)  # (384)
 
         os1_v2t_s3 = F.interpolate(vis_feat, size=(8, 8), mode='bilinear', align_corners=False)  # b*24*16*16
         os1_v2t_s3 = os1_v2t_s3.permute(0, 2, 3, 1).contiguous()  # b*8*8*3
         os1_v2t_s3 = F.interpolate(os1_v2t_s3, size=(8, 3), mode='bilinear', align_corners=False)  # b*16*16*
         os1_v2t_s3 = os1_v2t_s3.permute(0, 3, 1, 2).contiguous()  # b*3*8*8
         os1_v2t_s3 = os1_v2t_s3.view(B, -1)  # (b, 192)
-        os1_v2t_s3_global = os1_v2t_s3.mean(0)  # 192)
+        os1_v2t_s3_global = os1_v2t_s3.mean(0)  # (192)
 
-        out = self.out(os1).sigmoid()
+        out = self.out(os1).sigmoid() # [B,1,224,224]
 
         # reshape text feature
-        txt16 = txt16.mean(1)
-        txt8 = txt8.mean(1)
-        txt4 = txt4.mean(1)
+        txt16 = txt16.mean(1)  # [B,24,768] -> [B,768]
+        txt8 = txt8.mean(1) # [B,12,384] -> [B,384]
+        txt4 = txt4.mean(1) # [B,9,192] -> [B,192]
 
         # normalization
-        txt_means = [txt16, txt8, txt4]
-        vis_means = [os1_v2t_s1, os1_v2t_s2, os1_v2t_s3]
+        txt_means = [txt16, txt8, txt4] # [B,768] [B,384] [B,192]
+        vis_means = [os1_v2t_s1, os1_v2t_s2, os1_v2t_s3] # [B,768] [B,384] [B,192]
 
-        txt_means = [F.normalize(item, p=2, dim=-1, eps=1e-12) for item in txt_means]
+        txt_means = [F.normalize(item, p=2, dim=-1, eps=1e-12) for item in txt_means]  # l2 norm
         vis_means = [F.normalize(item, p=2, dim=-1, eps=1e-12) for item in vis_means]
+
+        with torch.no_grad():
+            tv = self.text2vis(text_output)  # B,L,24
+            tv = F.normalize(tv, dim=-1)
+            os1n = F.normalize(os1, dim=1)  # B,24,H,W
+            word_pixel_sim = torch.einsum('blc,bchw->blhw', tv, os1n)  # cosine over channel
+            # scale to [0,1]
+            b, l, h, w = word_pixel_sim.shape
+            word_pixel_sim = word_pixel_sim.view(b, l, -1)
+            minv = word_pixel_sim.min(dim=-1, keepdim=True)[0]
+            maxv = word_pixel_sim.max(dim=-1, keepdim=True)[0]
+            word_pixel_sim = (word_pixel_sim - minv) / (maxv - minv + 1e-6) # min-max归一化确保相似度在[0,1]之间
+            word_pixel_sim = word_pixel_sim.view(b, l, h, w)
 
         if epoch == 20:
             # self.feat1 = self.feat1.mul_(alpha).add_((1 - alpha) * os1_v2t_s1_global)
 
-            self.feat1.append(os1_v2t_s1_global.unsqueeze(0))
-            self.feat2.append(os1_v2t_s2_global.unsqueeze(0))
-            self.feat3.append(os1_v2t_s3_global.unsqueeze(0))
-            self.feat1_global = torch.cat(self.feat1, dim=0).mean(
-                0)  # print(self.feat1_global.shape)   # 1 epoch  forward  110
-            self.feat2_global = torch.cat(self.feat2, dim=0).mean(0)
-            self.feat3_global = torch.cat(self.feat3, dim=0).mean(0)
+            self.feat1.append(os1_v2t_s1_global.unsqueeze(0)) # [1,768]
+            self.feat2.append(os1_v2t_s2_global.unsqueeze(0)) # [1,384]
+            self.feat3.append(os1_v2t_s3_global.unsqueeze(0)) # [1,192]
+            self.feat1_global = torch.cat(self.feat1, dim=0).mean(0) # [768]
+                  # print(self.feat1_global.shape)   # 1 epoch  forward  110
+            self.feat2_global = torch.cat(self.feat2, dim=0).mean(0) # [384]
+            self.feat3_global = torch.cat(self.feat3, dim=0).mean(0) # [192]
         elif epoch > 20:
             # print(self.feat1_global.shape,os1_v2t_s1_global.shape)  #() (768,)
-
+            # ema更新
             self.feat1_global = self.feat1_global.mul_(self.alpha).add_((1 - self.alpha) * os1_v2t_s1_global)
             self.feat2_global = self.feat2_global.mul_(self.alpha).add_((1 - self.alpha) * os1_v2t_s2_global)
             self.feat3_global = self.feat3_global.mul_(self.alpha).add_((1 - self.alpha) * os1_v2t_s3_global)
 
-        return out, txt_means, vis_means
+        return out, txt_means, vis_means, word_pixel_sim
 
 if __name__ == '__main__':
     # args = get_parser()

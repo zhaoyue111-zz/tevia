@@ -10,6 +10,9 @@ import utils.config as config
 import os
 from pytorch_lightning.loggers import TensorBoardLogger
 
+from utils.util import get_parser
+
+
 def evaluate_one_model(model_path, args, dl_test):
     model = TeViaWrapper(args)
     ckpt = torch.load(model_path, map_location='cpu', weights_only=False)["state_dict"]

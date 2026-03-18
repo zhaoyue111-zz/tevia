@@ -1,131 +1,174 @@
-import csv
-from pathlib import Path
-
-import cv2
+import os
 import numpy as np
-from typing import Dict, List
+import pandas as pd
+from PIL import Image
 
+def _to_numpy_mask(mask):
+    if hasattr(mask, "detach"):
+        mask = mask.detach().cpu().numpy()
+    if mask.ndim == 3 and mask.shape[0] == 1:
+        mask = mask[0]
+    if mask.ndim != 2:
+        raise ValueError("mask must be [H,W] or [1,H,W]")
+    if mask.dtype != np.bool_:
+        mask = mask > 0
+    return mask.astype(np.uint8)
 
-def binarize_mask(mask_path: Path) -> np.ndarray:
-    """
-    读取掩码 PNG，并转为二值图 (uint8 0/1)。
-    兼容灰度或 RGB 可视化掩码：只要像素非 0 即视为前景。
-    """
-    img = cv2.imdecode(np.fromfile(str(mask_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise ValueError(f"无法读取图片：{mask_path}")
-
-    if img.ndim == 3:
-        # BGR/RGBA -> 灰度
-        if img.shape[2] == 4:
-            img = img[:, :, :3]
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    else:
-        gray = img
-
-    binary = (gray > 0).astype(np.uint8)
-    return binary
-
-
-def connected_components(binary: np.ndarray, min_area: int = 30):
-    """
-    返回连通域（视作感染灶）的统计信息列表。
-    用 8 邻域连通；过滤掉小噪声区域。
-    """
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
-
+def _label_components(binary):
+    H, W = binary.shape
+    labels = np.zeros((H, W), dtype=np.int32)
     comps = []
-    for label in range(1, num_labels):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        if area < min_area:
-            continue
-        cx, cy = centroids[label]  # x,y
-        comps.append({"area": area, "cx": float(cx), "cy": float(cy)})
-    return comps
+    cid = 0
+    for y in range(H):
+        for x in range(W):
+            if binary[y, x] == 1 and labels[y, x] == 0:
+                cid += 1
+                stack = [(y, x)]
+                labels[y, x] = cid
+                area = 0
+                ymin = y; ymax = y; xmin = x; xmax = x
+                while stack:
+                    cy, cx = stack.pop()
+                    area += 1
+                    if cy < ymin: ymin = cy
+                    if cy > ymax: ymax = cy
+                    if cx < xmin: xmin = cx
+                    if cx > xmax: xmax = cx
+                    for ny in (cy-1, cy, cy+1):
+                        for nx in (cx-1, cx, cx+1):
+                            if ny < 0 or ny >= H or nx < 0 or nx >= W:
+                                continue
+                            if binary[ny, nx] == 1 and labels[ny, nx] == 0:
+                                labels[ny, nx] = cid
+                                stack.append((ny, nx))
+                comps.append({"id": cid, "area": area, "bbox": (ymin, xmin, ymax, xmax)})
+    return labels, comps
 
+def _dominant(comps):
+    if not comps:
+        return None
+    return max(comps, key=lambda c: c["area"])
 
-def side_from_cx(cx_norm: float, buffer: float = 0.05) -> str:
-    """
-    根据归一化横坐标判断左右肺，并在 0.5 两侧设置缓冲带：
-    - x < 0.5 - buffer -> left lung
-    - x > 0.5 + buffer -> right lung
-    - 其余中间区域统一归为 left lung，减少轻微抖动导致的左右切换。
-    """
-    mid_left = 0.5 - buffer
-    mid_right = 0.5 + buffer
-    if cx_norm < mid_left:
-        return "left lung"
-    if cx_norm > mid_right:
-        return "right lung"
-    # 中间缓冲区统一偏向一侧（这里选左侧），保证相近位置的切片描述更稳定
-    return "left lung"
+def _overall_horizontal_label(binary, center_thresh=(0.4, 0.6)):
+    H, W = binary.shape
+    xs = np.where(binary == 1)[1]
+    if xs.size == 0:
+        return "center"
+    left = np.sum(xs < W / 2)
+    right = np.sum(xs >= W / 2)
+    total = left + right
+    if total == 0:
+        return "center"
+    left_ratio = left / total
+    if center_thresh[0] <= left_ratio <= center_thresh[1]:
+        return "center"
+    return "left" if left_ratio > center_thresh[1] else "right"
 
-
-def level_from_cy(cy_norm: float) -> str:
-    # 三分法：upper/middle/lower
-    if cy_norm < 1 / 3:
-        return "upper"
-    if cy_norm < 2 / 3:
+def _overall_vertical_label(binary):
+    H, W = binary.shape
+    ys = np.where(binary == 1)[0]
+    if ys.size == 0:
         return "middle"
-    return "lower"
+    u = np.sum(ys < H / 3)
+    m = np.sum((ys >= H / 3) & (ys < 2 * H / 3))
+    d = np.sum(ys >= 2 * H / 3)
+    if u >= m and u >= d:
+        return "upper"
+    if d >= m and d >= u:
+        return "lower"
+    return "middle"
 
+def _size_class_global(binary):
+    area_ratio = binary.sum() / float(binary.shape[0] * binary.shape[1])
+    if area_ratio < 0.15:
+        return "<15%"
+    if area_ratio <= 0.35:
+        return "15%~35%"
+    return ">35%"
 
-def build_description(h: int, w: int, comps: List[Dict]) -> str:
-    n = len(comps)
-    if n == 0:
-        return "No pulmonary infection, zero infected areas."
+def _holes_present_global(binary):
+    ys, xs = np.where(binary == 1)
+    if ys.size == 0:
+        return "none"
+    ymin, ymax = ys.min(), ys.max()
+    xmin, xmax = xs.min(), xs.max()
+    box = binary[ymin:ymax + 1, xmin:xmax + 1]
+    inv = (box == 0).astype(np.uint8)
+    Hb, Wb = inv.shape
+    labels = np.zeros_like(inv, dtype=np.int32)
+    cid = 0
+    def touches_border(pixels):
+        for py, px in pixels:
+            if py == 0 or py == Hb - 1 or px == 0 or px == Wb - 1:
+                return True
+        return False
+    holes = 0
+    for y in range(Hb):
+        for x in range(Wb):
+            if inv[y, x] == 1 and labels[y, x] == 0:
+                cid += 1
+                stack = [(y, x)]
+                labels[y, x] = cid
+                pixels = []
+                while stack:
+                    cy, cx = stack.pop()
+                    pixels.append((cy, cx))
+                    for ny in (cy - 1, cy, cy + 1):
+                        for nx in (cx - 1, cx, cx + 1):
+                            if ny < 0 or ny >= Hb or nx < 0 or nx >= Wb:
+                                continue
+                            if inv[ny, nx] == 1 and labels[ny, nx] == 0:
+                                labels[ny, nx] = cid
+                                stack.append((ny, nx))
+                if not touches_border(pixels):
+                    holes += 1
+    return "have" if holes > 0 else "no"
 
-    # 每个灶按质心确定侧别与上下肺
-    locations = []
-    sides = set()
-    for c in comps:
-        cxn = c["cx"] / w
-        cyn = c["cy"] / h
-        side = side_from_cx(cxn)
-        level = level_from_cy(cyn)
-        sides.add(side)
-        locations.append((level, side))
-
-    # locations 去重并排序：upper->middle->lower，left->right
-    level_order = {"upper": 0, "middle": 1, "lower": 2}
-    side_order = {"left lung": 0, "right lung": 1}
-    locations = sorted(set(locations), key=lambda x: (level_order[x[0]], side_order[x[1]]))
-
-    if len(sides) == 2:
-        laterality = "Bilateral pulmonary infection"
+def generate_liver_prompt(mask, slice_id=None, center_thresh=(0.4, 0.6)):
+    binary = _to_numpy_mask(mask)
+    if binary.sum() == 0:
+        return "no liver"
+    _, comps = _label_components(binary)
+    N = len(comps)
+    if N <= 0:
+        return "no liver"
+    if N == 1:
+        num_phrase = "one region"
+    elif N == 2:
+        num_phrase = "two region"
+    elif N==3:
+        num_phrase = "three region"
+    elif N==4:
+        num_phrase="four region"
+    elif N==5:
+        num_phrase="five region"
     else:
-        laterality = "Unilateral pulmonary infection"
+        num_phrase = "multi region"
+        print(f"[sos] region over 3, {N}")
+    hpos = _overall_horizontal_label(binary, center_thresh=center_thresh)
+    vpos = _overall_vertical_label(binary)
+    holes = _holes_present_global(binary)
+    return f"liver;{num_phrase},{hpos};{vpos};{holes} holes"
 
-    # 只输出最多两个定位点，避免太长；与示例“two infected areas”一致
-    loc_text = " and ".join([f"{lvl} {sd}" for lvl, sd in locations[:2]])
-    return f"{laterality}, {n} infected areas, {loc_text}."
+def generate_prompts_csv(image_dir, gt_dir, out_csv, exts=(".png",".jpg",".jpeg",".bmp",".tif",".tiff")):
+    files = [f for f in os.listdir(gt_dir) if os.path.splitext(f.lower())[1] in exts]
+    files.sort()
+    rows = []
+    for fname in files:
+        gt_path = os.path.join(gt_dir, fname)
+        image_path = os.path.join(image_dir, fname)
+        if not os.path.isfile(gt_path):
+            print(f"no gt path:{gt_path}")
+            continue
+        if not os.path.isfile(image_path):
+            print(f"no image path:{image_path}")
+            continue
+        mask = np.array(Image.open(gt_path).convert("L"))
+        desc = generate_liver_prompt(mask, slice_id=os.path.splitext(fname)[0])
+        rows.append({"filename": fname, "description": desc})
+    pd.DataFrame(rows).to_csv(out_csv, index=False)
 
-
-def main():
-    root = Path(__file__).parent
-    mask_dir = root / "data" / "CT_MRI_DATA" / "Source" / "test" / "gt" / "pngs"
-    if not mask_dir.exists():
-        raise FileNotFoundError(f"找不到目录：{mask_dir}")
-
-    out_csv = root / "data" / "CT_MRI_DATA" / "Source" / "prompt" / "test.csv"
-    out_csv.parent.mkdir(parents=True, exist_ok=True)
-
-    mask_files = sorted(mask_dir.glob("*.png"))
-
-    with out_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["filename", "description"])
-
-        for p in mask_files:
-            binary = binarize_mask(p)
-            h, w = binary.shape
-            comps = connected_components(binary, min_area=1)
-            desc = build_description(h, w, comps)
-            writer.writerow([p.name, desc])
-
-    print(f"Saved: {out_csv}")
-
-
-if __name__ == "__main__":
-    main()
-
+image_dir="data/CT_MRI_DATA/Source/test/image/pngs"
+gt_dir="data/CT_MRI_DATA/Source/test/gt/pngs"
+out_csv="data/CT_MRI_DATA/Source/prompt/test_new.csv"
+generate_prompts_csv(image_dir,gt_dir,out_csv)

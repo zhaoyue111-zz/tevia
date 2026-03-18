@@ -2,6 +2,18 @@ import os
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module="lightning_fabric")
 
+import random
+import numpy as np
+import torch
+
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
 from pytorch_lightning.loggers import TensorBoardLogger
 from torch.utils.data import DataLoader
 from utils.dataset import QaTa
@@ -10,7 +22,6 @@ import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping
 import torch.multiprocessing
 from utils.util import get_parser
-import numpy as np
 torch.multiprocessing.set_sharing_strategy('file_system')
 from sklearn.model_selection import GroupKFold
 from torch.utils.data import Subset
@@ -19,6 +30,8 @@ from torch.utils.data import Subset
 # train.py
 # -----------------------------------------------------------------------------
 if __name__ == '__main__':
+    set_seed(42)
+
     if not hasattr(np, "Inf"):
         np.Inf = np.inf
 

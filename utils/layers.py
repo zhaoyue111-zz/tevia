@@ -7,7 +7,9 @@ from monai.networks.blocks.unetr_block import UnetrUpBlock
 
 
 class PositionalEncoding(nn.Module):
-
+    '''
+    为序列特征添加可学习位置编码  
+    '''
     def __init__(self, d_model: int, dropout=0, max_len: int = 5000) -> None:
         super(PositionalEncoding, self).__init__()
 
@@ -21,6 +23,10 @@ class PositionalEncoding(nn.Module):
         self.register_buffer('pe', pe)
 
     def forward(self, x):
+        '''
+        x:[B,L,C]
+        return: [B,L,C]
+        '''
         #  output = word_embedding + positional_embedding
         x = x + nn.Parameter(self.pe[:, :x.size(1)], requires_grad=False)  # size = [batch, L, d_model]
         return self.dropout(x)  # size = [batch, L, d_model]
@@ -39,6 +45,7 @@ class GuideDecoderLayer(nn.Module):
         self.self_attn = nn.MultiheadAttention(embed_dim=in_channels, num_heads=1, batch_first=True)
         self.cross_attn = nn.MultiheadAttention(embed_dim=in_channels, num_heads=4, batch_first=True)
 
+        #[input_text_len,embed_dim] -> [output_text_len,in_channels]
         self.text_project = nn.Sequential(
             nn.Conv1d(input_text_len, output_text_len, kernel_size=1, stride=1),
             nn.GELU(),
@@ -53,24 +60,28 @@ class GuideDecoderLayer(nn.Module):
         self.norm2 = nn.LayerNorm(in_channels)
 
         self.scale = nn.Parameter(torch.tensor(0.01), requires_grad=True)
-        self.prompt = nn.Parameter(torch.zeros(output_text_len, in_channels), requires_grad=True)
+        self.prompt = nn.Parameter(torch.zeros(output_text_len, in_channels), requires_grad=True) # [L',Cv]
 
     def forward(self, x, txt, epoch, feat):
         '''
-        x:[B N C1]
-        txt:[B,L,C]
+        x:[B N Cv]  N=H*W Cv=in_channels
+        txt:[B,L,Ct] L=文本长度24/12/9  Ct=768
+
+        return:
+        vis:[B,N,Cv]
+        txt:[B,L',Cv] L'=output_text_len
         '''
         # x (8,49,768)
 
-        txt = self.text_project(txt)
-        txt = txt + self.prompt * txt
+        txt = self.text_project(txt) # [B,L',Cv] L'=output_text_len
+        txt = txt + self.prompt * txt # [B,L',Cv]
         # print(self.prompt.shape)
 
         # Self-Attention
 
-        vis2 = self.norm1(x)
+        vis2 = self.norm1(x) # [B,N,Cv] 
 
-        q = k = self.vis_pos(vis2)  # (8, 49, 768) (8, 196, 384) (8, 784, 192)
+        q = k = self.vis_pos(vis2)  # [B,N,Cv] (8, 49, 768) (8, 196, 384) (8, 784, 192)
         #######
         if epoch > 20:
             vis2 = self.norm1(x)
@@ -83,20 +94,20 @@ class GuideDecoderLayer(nn.Module):
         #####
 
         # print(k.shape)
-        vis2 = self.self_attn(q, k, value=vis2)[0]
+        vis2 = self.self_attn(q, k, value=vis2)[0] # [B,N,Cv]
         vis2 = self.self_attn_norm(vis2)
 
-        vis = x + vis2
+        vis = x + vis2  # [B,N,Cv]
 
         # Cross-Attention
         vis2 = self.norm2(vis)
 
         # vis2 = self.norm2(x)
-        vis2, _ = self.cross_attn(query=self.vis_pos(vis2),
-                                  key=self.txt_pos(txt),
-                                  value=txt)
-        vis2 = self.cross_attn_norm(vis2)
-        vis = vis + self.scale * vis2
+        vis2, _ = self.cross_attn(query=self.vis_pos(vis2), # [B,N,Cv]
+                                  key=self.txt_pos(txt), #[B,L',Cv]
+                                  value=txt) # [B,L',Cv]
+        vis2 = self.cross_attn_norm(vis2) # [B,N,Cv]
+        vis = vis + self.scale * vis2 # [B,N,Cv]
         # print(vis.shape)
         # exit()
 
@@ -110,16 +121,25 @@ class GuideDecoder(nn.Module):
 
         self.guide_layer = GuideDecoderLayer(in_channels, text_len)  # for skip
         self.spatial_size = spatial_size
-        self.decoder = UnetrUpBlock(2, in_channels, out_channels, 3, 2, norm_name='BATCH')
+        self.decoder = UnetrUpBlock(2, in_channels, out_channels, 3, 2, norm_name='BATCH') # 上采样融合skip
 
     def forward(self, vis, skip_vis, txt, epoch, feat):
+        """
+        vis:[B,N,in_channel] N=H*W
+        txt:[B,text_len,Ct]
+        skip_vis:[B,N',in_channel] N'=2H*2W
+        feat:[in_channel]
+        return:
+        output: [B,N',out_channel]  N'=2H*2W
+        retxt: [B,text_len,in_channel]
+        """
         if txt is not None:
             vis, retxt = self.guide_layer(vis, txt, epoch, feat)
 
         vis = rearrange(vis, 'B (H W) C -> B C H W', H=self.spatial_size, W=self.spatial_size)
         skip_vis = rearrange(skip_vis, 'B (H W) C -> B C H W', H=self.spatial_size * 2, W=self.spatial_size * 2)
 
-        output = self.decoder(vis, skip_vis)
+        output = self.decoder(vis, skip_vis) # [B,out_channel,2H,2W]
         output = rearrange(output, 'B C H W -> B (H W) C')
 
         return output, retxt
